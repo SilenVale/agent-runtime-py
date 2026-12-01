@@ -9,6 +9,7 @@ description = "Python + PostgreSQL implementation of a general-purpose Agent Wor
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115.0",
+    "kafka-python-ng>=2.2.3",
     "psycopg[binary]>=3.2.0",
     "uvicorn>=0.32.0",
 ]
