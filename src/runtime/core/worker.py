@@ -133,17 +133,18 @@ def takeover_task(
                     if status != "ACCEPTED" or current_owner is not None:
                         ignore_reason = "invalid_start_state"
                 elif msg.op_type == "RECOVER":
-                    if status != "RUNNING" or not lease_expired:
+                    if status not in {"RUNNING", "RECONCILING"} or not lease_expired:
                         ignore_reason = "lease_still_active_or_invalid_recover_state"
                 else:
                     ignore_reason = f"unsupported_op_type:{msg.op_type}"
 
                 if ignore_reason is None:
                     new_epoch = current_epoch + 1
+                    next_status = "RECONCILING" if status == "RECONCILING" else "RUNNING"
                     cur.execute(
                         """
                         UPDATE tasks
-                        SET status = 'RUNNING',
+                        SET status = %s,
                             owner = %s,
                             epoch = %s,
                             lease_expires_at = now() + (%s * interval '1 second'),
@@ -151,7 +152,7 @@ def takeover_task(
                             updated_at = now()
                         WHERE task_id = %s
                         """,
-                        (worker_id, new_epoch, lease_ttl_seconds, lease_ttl_seconds, msg.task_id),
+                        (next_status, worker_id, new_epoch, lease_ttl_seconds, lease_ttl_seconds, msg.task_id),
                     )
                     cur.execute(
                         """
@@ -467,3 +468,168 @@ class WorkerConsumer:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+# --- 5. Purchase Workflow Execution Adapter ---
+
+
+@dataclass(frozen=True)
+class PurchaseExecutionResult:
+    task_id: str
+    owner: str
+    epoch: int
+    thread_id: str
+    task_status: str  # SUCCEEDED | RECONCILING | PAUSED
+    operation_id: str | None
+    order_no: str | None
+    checkpoint_ref: str | None
+    resumed_from_bundle: bool
+
+
+def execute_purchase_task(
+    *,
+    task_id: str,
+    owner: str,
+    epoch: int,
+    business_client: Any,
+    database_url: str | None = None,
+    interrupt_before: list[str] | None = None,
+    initial_order_status: str = "SUBMITTED",
+    drop_response_after_commit: bool = False,
+    skip_publish_bundle: bool = False,
+) -> PurchaseExecutionResult:
+    """Drive the fixed-version purchase graph under a claimed (owner, epoch) lease.
+
+    Imports the published tasks.checkpoint_ref bundle into this epoch's isolated thread when present,
+    runs T3-T5 inside the purchase node, publishes a new immutable bundle (T6), and converges
+    the task to SUCCEEDED when the business operation is confirmed.
+    """
+    from runtime.core.ledger import ACTIVE_LEDGER_TASK_STATUSES, OwnershipLostError
+    from runtime.purchase.graph import (
+        build_purchase_graph,
+        build_recovery_bundle,
+        epoch_thread_id,
+        import_bundle_to_epoch_thread,
+        load_checkpoint_bundle,
+        open_checkpointer,
+        publish_checkpoint_bundle,
+    )
+
+    with open_connection(database_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT status, workflow_version, payload, checkpoint_ref
+                FROM tasks
+                WHERE task_id = %s
+                  AND status = ANY(%s)
+                  AND owner = %s
+                  AND epoch = %s
+                  AND lease_expires_at > now()
+                """,
+                (task_id, list(ACTIVE_LEDGER_TASK_STATUSES), owner, epoch),
+            )
+            task_row = cur.fetchone()
+            if task_row is None:
+                raise OwnershipLostError(
+                    f"Cannot execute task={task_id}: ownership/lease invalid for owner={owner}, epoch={epoch}"
+                )
+            _, workflow_version, task_payload, existing_checkpoint_ref = task_row
+
+    thread_id = epoch_thread_id(task_id, epoch)
+    config = {"configurable": {"thread_id": thread_id}}
+    resumed_from_bundle = False
+
+    with open_checkpointer(database_url) as checkpointer:
+        graph = build_purchase_graph(
+            checkpointer=checkpointer,
+            business_client=business_client,
+            database_url=database_url,
+            initial_order_status=initial_order_status,
+            drop_response_after_commit=drop_response_after_commit,
+            interrupt_before=interrupt_before,
+        )
+
+        initial_state = {
+            "task_id": task_id,
+            "owner": owner,
+            "epoch": epoch,
+            "sku": task_payload["sku"],
+            "qty": int(task_payload["qty"]),
+        }
+
+        if existing_checkpoint_ref:
+            with open_connection(database_url) as conn:
+                bundle = load_checkpoint_bundle(
+                    conn,
+                    bundle_id=existing_checkpoint_ref,
+                    expected_task_id=task_id,
+                    expected_graph_version=workflow_version,
+                )
+            next_in_bundle = list(bundle.state_snapshot.get("next_nodes", []))
+            if next_in_bundle:
+                import_bundle_to_epoch_thread(
+                    graph=graph,
+                    bundle=bundle,
+                    new_owner=owner,
+                    new_epoch=epoch,
+                )
+                resumed_from_bundle = True
+                graph.invoke(None, config=config)
+            else:
+                # Bundle finished earlier (e.g., RECONCILING waiting for final confirmation):
+                # re-invoke safely; write node checks operations/stages and reconciles without duplicating.
+                graph.invoke(initial_state, config=config)
+        else:
+            graph.invoke(initial_state, config=config)
+
+        snapshot = graph.get_state(config)
+        values = dict(snapshot.values or {})
+        next_nodes = list(snapshot.next or [])
+
+        published_ref = existing_checkpoint_ref
+        if not skip_publish_bundle:
+            new_bundle = build_recovery_bundle(graph=graph, task_id=task_id, epoch=epoch)
+            with open_connection(database_url) as conn:
+                ok_pub = publish_checkpoint_bundle(conn, bundle=new_bundle, owner=owner, epoch=epoch)
+            if not ok_pub:
+                raise OwnershipLostError(
+                    f"Failed to publish checkpoint bundle for task={task_id}, owner={owner}, epoch={epoch}"
+                )
+            published_ref = new_bundle.bundle_id
+
+    op_status = values.get("op_status")
+    order_no = values.get("order_no")
+    operation_id = values.get("operation_id")
+
+    if not next_nodes and op_status == "SUCCEEDED":
+        with open_connection(database_url) as conn:
+            ok_done = complete_task(
+                conn,
+                task_id=task_id,
+                owner=owner,
+                epoch=epoch,
+                terminal_status="SUCCEEDED",
+                payload={"order_no": order_no, "operation_id": operation_id},
+            )
+        if not ok_done:
+            raise OwnershipLostError(
+                f"Failed to complete task={task_id} for owner={owner}, epoch={epoch}"
+            )
+        final_status = "SUCCEEDED"
+    elif op_status == "RECONCILING":
+        final_status = "RECONCILING"
+    else:
+        final_status = "PAUSED"
+
+    return PurchaseExecutionResult(
+        task_id=task_id,
+        owner=owner,
+        epoch=epoch,
+        thread_id=thread_id,
+        task_status=final_status,
+        operation_id=operation_id,
+        order_no=order_no,
+        checkpoint_ref=published_ref,
+        resumed_from_bundle=resumed_from_bundle,
+    )
