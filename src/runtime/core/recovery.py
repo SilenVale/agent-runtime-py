@@ -7,6 +7,8 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
+from runtime.config import get_dispatch_topic
+
 
 # --- 1. Contracts ---
 
@@ -26,36 +28,44 @@ def _new_message_id() -> str:
 def _enqueue_recovery(
     cur: psycopg.Cursor[Any],
     *,
+    tenant_id: str,
     task_id: str,
     current_epoch: int,
     current_dispatch_seq: int,
+    execution_batch_id: str,
     retry_interval_seconds: float,
 ) -> RecoveryScheduled:
     new_dispatch_seq = current_dispatch_seq + 1
     message_id = _new_message_id()
+    dispatch_topic = get_dispatch_topic()
 
     cur.execute(
         """
-        UPDATE tasks
+        UPDATE task
         SET dispatch_seq = %s,
             next_check_at = now() + (%s * interval '1 second'),
             updated_at = now()
-        WHERE task_id = %s
+        WHERE tenant_id = %s AND task_id = %s
         """,
-        (new_dispatch_seq, retry_interval_seconds, task_id),
+        (new_dispatch_seq, retry_interval_seconds, tenant_id, task_id),
     )
     cur.execute(
         """
         INSERT INTO outbox (
-            message_id, task_id, op_type, dispatch_seq, expected_epoch, payload, status
+            message_id, tenant_id, task_id, kind, topic, partition_key,
+            dispatch_seq, expected_epoch, execution_batch_id, payload, status
         )
-        VALUES (%s, %s, 'RECOVER', %s, %s, %s, 'PENDING')
+        VALUES (%s, %s, %s, 'RECOVER', %s, %s, %s, %s, %s, %s, 'PENDING')
         """,
         (
             message_id,
+            tenant_id,
+            task_id,
+            dispatch_topic,
             task_id,
             new_dispatch_seq,
             current_epoch,
+            execution_batch_id,
             Jsonb({"task_id": task_id, "reason": "lease_expired"}),
         ),
     )
@@ -81,10 +91,11 @@ def schedule_recovery_for_task(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT epoch, dispatch_seq
-                FROM tasks
+                SELECT tenant_id, epoch, dispatch_seq, execution_batch_id
+                FROM task
                 WHERE task_id = %s
                   AND status = 'RUNNING'
+                  AND recovery_paused = FALSE
                   AND lease_expires_at <= now()
                 FOR UPDATE
                 """,
@@ -93,12 +104,19 @@ def schedule_recovery_for_task(
             row = cur.fetchone()
             if row is None:
                 return None
-            current_epoch, current_dispatch_seq = int(row[0]), int(row[1])
+            tenant_id, current_epoch, current_dispatch_seq, execution_batch_id = (
+                str(row[0]),
+                int(row[1]),
+                int(row[2]),
+                str(row[3]),
+            )
             return _enqueue_recovery(
                 cur,
+                tenant_id=tenant_id,
                 task_id=task_id,
                 current_epoch=current_epoch,
                 current_dispatch_seq=current_dispatch_seq,
+                execution_batch_id=execution_batch_id,
                 retry_interval_seconds=retry_interval_seconds,
             )
 
@@ -118,9 +136,10 @@ def scan_and_schedule_recovery_once(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT task_id, epoch, dispatch_seq
-                FROM tasks
+                SELECT tenant_id, task_id, epoch, dispatch_seq, execution_batch_id
+                FROM task
                 WHERE status = 'RUNNING'
+                  AND recovery_paused = FALSE
                   AND next_check_at <= now()
                   AND lease_expires_at <= now()
                 ORDER BY next_check_at, task_id
@@ -130,13 +149,15 @@ def scan_and_schedule_recovery_once(
                 (batch_size,),
             )
             rows = cur.fetchall()
-            for task_id, current_epoch, current_dispatch_seq in rows:
+            for tenant_id, task_id, current_epoch, current_dispatch_seq, execution_batch_id in rows:
                 scheduled.append(
                     _enqueue_recovery(
                         cur,
-                        task_id=task_id,
+                        tenant_id=str(tenant_id),
+                        task_id=str(task_id),
                         current_epoch=int(current_epoch),
                         current_dispatch_seq=int(current_dispatch_seq),
+                        execution_batch_id=str(execution_batch_id),
                         retry_interval_seconds=retry_interval_seconds,
                     )
                 )

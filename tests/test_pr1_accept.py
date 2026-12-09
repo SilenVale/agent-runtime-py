@@ -36,14 +36,14 @@ def _cleanup_by_prefix(prefix: str) -> None:
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT task_id FROM tasks WHERE idempotency_key LIKE %s",
+                    "SELECT task_id FROM task WHERE idempotency_key LIKE %s",
                     (f"{prefix}%",),
                 )
                 task_ids = [row[0] for row in cur.fetchall()]
                 if task_ids:
-                    cur.execute("DELETE FROM events WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM event WHERE task_id = ANY(%s)", (task_ids,))
                     cur.execute("DELETE FROM outbox WHERE task_id = ANY(%s)", (task_ids,))
-                    cur.execute("DELETE FROM tasks WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM task WHERE task_id = ANY(%s)", (task_ids,))
 
 
 def _fetch_three_table_snapshot(
@@ -53,8 +53,8 @@ def _fetch_three_table_snapshot(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT task_id, status, epoch, dispatch_seq, request_hash, budget_limit, budget_used
-                FROM tasks
+                SELECT task_id, status, epoch, dispatch_seq, request_digest, budget_limit, budget_used, last_event_seq
+                FROM task
                 WHERE tenant_id = %s AND actor_id = %s AND idempotency_key = %s
                 """,
                 (tenant_id, actor_id, idempotency_key),
@@ -66,8 +66,8 @@ def _fetch_three_table_snapshot(
             task_ids = [row[0] for row in tasks]
             cur.execute(
                 """
-                SELECT task_id, event_seq, event_type
-                FROM events
+                SELECT task_id, event_seq, type
+                FROM event
                 WHERE task_id = ANY(%s)
                 ORDER BY event_seq
                 """,
@@ -77,7 +77,7 @@ def _fetch_three_table_snapshot(
 
             cur.execute(
                 """
-                SELECT task_id, op_type, dispatch_seq, expected_epoch, status
+                SELECT task_id, kind, dispatch_seq, expected_epoch, status
                 FROM outbox
                 WHERE task_id = ANY(%s)
                 ORDER BY created_at
@@ -129,6 +129,7 @@ def test_concurrent_same_params_creates_single_task(test_prefix: str) -> None:
     )
     assert len(snap["tasks"]) == 1
     assert snap["tasks"][0][:4] == (only_task_id, "ACCEPTED", 0, 1)
+    assert snap["tasks"][0][7] == 1
     assert snap["events"] == [(only_task_id, 1, "TASK_ACCEPTED")]
     assert snap["outbox"] == [(only_task_id, "START", 1, 0, "PENDING")]
 

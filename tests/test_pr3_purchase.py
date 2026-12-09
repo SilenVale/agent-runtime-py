@@ -76,7 +76,7 @@ def _cleanup_by_prefix(prefix: str) -> None:
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT task_id FROM tasks WHERE idempotency_key LIKE %s",
+                    "SELECT task_id FROM task WHERE idempotency_key LIKE %s",
                     (f"{prefix}%",),
                 )
                 task_ids = [row[0] for row in cur.fetchall()]
@@ -84,17 +84,17 @@ def _cleanup_by_prefix(prefix: str) -> None:
                     for tid in task_ids:
                         for tbl in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
                             cur.execute(f"DELETE FROM {tbl} WHERE thread_id LIKE %s", (f"{tid}:%",))
-                    cur.execute("SELECT operation_id FROM operations WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("SELECT operation_id FROM operation WHERE task_id = ANY(%s)", (task_ids,))
                     op_ids = [row[0] for row in cur.fetchall()]
                     if op_ids:
                         cur.execute("DELETE FROM purchase_orders WHERE operation_id = ANY(%s)", (op_ids,))
-                    cur.execute("DELETE FROM stages WHERE task_id = ANY(%s)", (task_ids,))
-                    cur.execute("DELETE FROM operations WHERE task_id = ANY(%s)", (task_ids,))
-                    cur.execute("DELETE FROM checkpoint_bundles WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM operation WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM task_stage WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM recovery_snapshot WHERE task_id = ANY(%s)", (task_ids,))
                     cur.execute("DELETE FROM inbox WHERE task_id = ANY(%s)", (task_ids,))
-                    cur.execute("DELETE FROM events WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM event WHERE task_id = ANY(%s)", (task_ids,))
                     cur.execute("DELETE FROM outbox WHERE task_id = ANY(%s)", (task_ids,))
-                    cur.execute("DELETE FROM tasks WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM task WHERE task_id = ANY(%s)", (task_ids,))
 
 
 def _poll_until(consumer: WorkerConsumer, *, predicate, timeout: float = 12.0) -> list[TakeoverResult]:
@@ -144,7 +144,7 @@ def _expire_and_handoff_directly(env: Pr3TestEnv, *, task_id: str, new_worker: s
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    UPDATE tasks
+                    UPDATE task
                     SET lease_expires_at = now() - interval '2 seconds',
                         next_check_at = now() - interval '2 seconds',
                         dispatch_seq = dispatch_seq + 1
@@ -228,7 +228,7 @@ def test_f02_purchase_end_to_end_via_kafka_and_worker(test_env: Pr3TestEnv) -> N
     with open_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT status, owner, epoch, result_ref, checkpoint_ref FROM tasks WHERE task_id = %s",
+                "SELECT status, owner, epoch, final_result_ref, valid_snapshot_id FROM task WHERE task_id = %s",
                 (accepted.task_id,),
             )
             assert cur.fetchone() == ("SUCCEEDED", "worker-f02", 1, result.order_no, result.checkpoint_ref)
@@ -249,7 +249,7 @@ def test_r05_t3_intent_reuse_and_params_hash_guard(test_env: Pr3TestEnv) -> None
     task_id = _accept_and_claim_directly(test_env, suffix="r05", worker_id="worker-a")
     expected_payload = {"sku": "DOCK-01", "qty": 3, "unit_price": 330, "total_amount": 990}
 
-    # Worker A persists T3 PENDING intent and crashes before calling purchase service
+    # Worker A persists T3 PLANNED intent (with RUNNING task_stage) and crashes before calling purchase service
     with open_connection() as conn:
         op_t3 = record_operation_intent(
             conn,
@@ -259,7 +259,13 @@ def test_r05_t3_intent_reuse_and_params_hash_guard(test_env: Pr3TestEnv) -> None
             action_key=PURCHASE_ACTION_KEY,
             request_payload=expected_payload,
         )
-        assert op_t3.existed is False and op_t3.status == "PENDING"
+        assert op_t3.existed is False and op_t3.status == "PLANNED"
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status FROM task_stage WHERE task_id = %s AND node_execution_id = %s",
+                (task_id, op_t3.node_execution_id),
+            )
+            assert cur.fetchone() == ("RUNNING",)
 
     # Reusing the same (task_id, action_key) with altered params must raise OperationParamsConflictError
     with open_connection() as conn:
@@ -285,6 +291,13 @@ def test_r05_t3_intent_reuse_and_params_hash_guard(test_env: Pr3TestEnv) -> None
     assert res_b.operation_id == op_t3.operation_id
     assert svc.query_call_count == 1
     assert svc.create_call_count == 1
+    with open_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status FROM task_stage WHERE task_id = %s AND node_key = %s",
+                (task_id, PURCHASE_STAGE_KEY),
+            )
+            assert cur.fetchone() == ("COMPLETED",)
 
 
 # --- 4. R06: T4 Committed + T5 Missing & 202 RECONCILING ---
@@ -337,7 +350,7 @@ def test_r06_t4_committed_t5_missing_reconciles_original_order(test_env: Pr3Test
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    UPDATE tasks
+                    UPDATE task
                     SET lease_expires_at = now() - interval '2 seconds',
                         next_check_at = now() - interval '2 seconds'
                     WHERE task_id = %s
@@ -394,7 +407,7 @@ def test_r06_t4_committed_t5_missing_reconciles_original_order(test_env: Pr3Test
     with open_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT status, owner, dispatch_seq, epoch, result_ref FROM tasks WHERE task_id = %s",
+                "SELECT status, owner, dispatch_seq, epoch, final_result_ref FROM task WHERE task_id = %s",
                 (accepted.task_id,),
             )
             assert cur.fetchone() == ("SUCCEEDED", "worker-b", 2, 2, orig_order_no)
@@ -424,7 +437,7 @@ def test_r06_accepted_202_reconciling_then_succeeds(test_env: Pr3TestEnv) -> Non
     new_epoch = _expire_and_handoff_directly(test_env, task_id=task_id, new_worker="worker-b")
     with open_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT status, owner, epoch FROM tasks WHERE task_id = %s", (task_id,))
+            cur.execute("SELECT status, owner, epoch FROM task WHERE task_id = %s", (task_id,))
             assert cur.fetchone() == ("RECONCILING", "worker-b", new_epoch)
 
     # External purchase system finalizes order -> Worker B reconciles and converges to SUCCEEDED
@@ -469,7 +482,7 @@ def test_r07_t5_t6_both_crash_orders_no_duplicate_order(test_env: Pr3TestEnv) ->
             assert publish_checkpoint_bundle(conn, bundle=premature, owner="worker-a", epoch=1) is False
         with open_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT checkpoint_ref FROM tasks WHERE task_id = %s", (t_t6_first,))
+                cur.execute("SELECT valid_snapshot_id FROM task WHERE task_id = %s", (t_t6_first,))
                 assert cur.fetchone()[0] is None
 
     # Order 2: T5 committed before T6 bundle published (skip_publish_bundle=True) -> Worker B reuses T5
@@ -489,7 +502,7 @@ def test_r07_t5_t6_both_crash_orders_no_duplicate_order(test_env: Pr3TestEnv) ->
     with open_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
-                cur.execute("UPDATE tasks SET status = 'RUNNING' WHERE task_id = %s", (t_t5_first,))
+                cur.execute("UPDATE task SET status = 'RUNNING' WHERE task_id = %s", (t_t5_first,))
 
     new_epoch = _expire_and_handoff_directly(test_env, task_id=t_t5_first, new_worker="worker-b")
     res_b = execute_purchase_task(
@@ -571,7 +584,7 @@ def test_r08_isolated_epoch_thread_ignores_stale_source_writes_and_detects_tampe
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE checkpoint_bundles SET bundle_hash = 'tampered_digest' WHERE bundle_id = %s",
+                    "UPDATE recovery_snapshot SET digest = 'tampered_digest' WHERE snapshot_id = %s",
                     (published_bundle_id,),
                 )
     with open_connection() as conn:

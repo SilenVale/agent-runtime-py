@@ -28,15 +28,27 @@ class DispatchMessage:
     expected_epoch: int
     payload: dict[str, Any]
 
+    @property
+    def kind(self) -> str:
+        return self.op_type
+
 
 @dataclass(frozen=True)
 class TakeoverResult:
     task_id: str
     message_id: str
-    decision: str
+    decision: str  # CLAIMED | IGNORED | DEFERRED
     decision_reason: str | None
     claimed_epoch: int | None
     deduplicated: bool
+
+    @property
+    def outcome(self) -> str:
+        return self.decision
+
+    @property
+    def acquired_epoch(self) -> int | None:
+        return self.claimed_epoch
 
 
 def deserialize_dispatch_message(raw: bytes) -> DispatchMessage:
@@ -44,7 +56,7 @@ def deserialize_dispatch_message(raw: bytes) -> DispatchMessage:
     return DispatchMessage(
         message_id=data["event_id"],
         task_id=data["task_id"],
-        op_type=data["op_type"],
+        op_type=data.get("kind") or data["op_type"],
         dispatch_seq=int(data["dispatch_seq"]),
         expected_epoch=int(data["expected_epoch"]),
         payload=data.get("payload", {}),
@@ -53,11 +65,6 @@ def deserialize_dispatch_message(raw: bytes) -> DispatchMessage:
 
 def _new_event_id() -> str:
     return f"evt_{uuid.uuid4().hex[:16]}"
-
-
-def _next_event_seq(cur: psycopg.Cursor[Any], task_id: str) -> int:
-    cur.execute("SELECT COALESCE(MAX(event_seq), 0) + 1 FROM events WHERE task_id = %s", (task_id,))
-    return int(cur.fetchone()[0])
 
 
 # --- 2. T2 Atomic Takeover Transaction ---
@@ -75,7 +82,7 @@ def takeover_task(
 ) -> TakeoverResult:
     """Execute T2 deduplication and lease/epoch takeover in a single short transaction.
 
-    Locks the target tasks row first (SELECT ... FOR UPDATE) so concurrent deliveries for the
+    Locks the target task row first (SELECT ... FOR UPDATE) so concurrent deliveries for the
     same task serialize cleanly before reading/writing inbox (with ON CONFLICT DO NOTHING fallback).
     """
     with conn.transaction():
@@ -84,12 +91,15 @@ def takeover_task(
             cur.execute(
                 """
                 SELECT
+                    tenant_id,
                     status,
                     epoch,
                     dispatch_seq,
                     owner,
+                    recovery_paused,
+                    execution_batch_id,
                     (lease_expires_at IS NULL OR lease_expires_at <= now()) AS lease_expired
-                FROM tasks
+                FROM task
                 WHERE task_id = %s
                 FOR UPDATE
                 """,
@@ -99,14 +109,23 @@ def takeover_task(
             if task_row is None:
                 raise LookupError(f"Task '{msg.task_id}' not found")
 
-            status, current_epoch, current_dispatch_seq, current_owner, lease_expired = task_row
+            (
+                tenant_id,
+                status,
+                current_epoch,
+                current_dispatch_seq,
+                current_owner,
+                recovery_paused,
+                execution_batch_id,
+                lease_expired,
+            ) = task_row
 
-            # 2. Check Inbox under the task row lock (READ COMMITTED sees committed peer writes)
+            # 2. Check inbox under the task row lock (READ COMMITTED sees committed peer writes)
             cur.execute(
                 """
-                SELECT decision, decision_reason, claimed_epoch
+                SELECT outcome, outcome_reason, acquired_epoch
                 FROM inbox
-                WHERE consumer_name = %s AND message_id = %s
+                WHERE consumer_key = %s AND message_id = %s
                 """,
                 (consumer_name, msg.message_id),
             )
@@ -123,7 +142,9 @@ def takeover_task(
             else:
                 # 3. Validate takeover preconditions for START / RECOVER
                 ignore_reason: str | None = None
-                if status in TERMINAL_STATUSES:
+                if recovery_paused:
+                    ignore_reason = "recovery_paused"
+                elif status in TERMINAL_STATUSES:
                     ignore_reason = f"terminal_status:{status}"
                 elif current_dispatch_seq != msg.dispatch_seq:
                     ignore_reason = "dispatch_seq_mismatch"
@@ -139,42 +160,70 @@ def takeover_task(
                     ignore_reason = f"unsupported_op_type:{msg.op_type}"
 
                 if ignore_reason is None:
-                    new_epoch = current_epoch + 1
+                    new_epoch = int(current_epoch) + 1
                     next_status = "RECONCILING" if status == "RECONCILING" else "RUNNING"
+                    execution_entry = {
+                        "type": msg.op_type,
+                        "execution_batch_id": execution_batch_id,
+                        "epoch": new_epoch,
+                        "message_id": msg.message_id,
+                        "dispatch_seq": msg.dispatch_seq,
+                    }
                     cur.execute(
                         """
-                        UPDATE tasks
+                        UPDATE task
                         SET status = %s,
                             owner = %s,
                             epoch = %s,
                             lease_expires_at = now() + (%s * interval '1 second'),
                             next_check_at = now() + (%s * interval '1 second'),
+                            execution_entry = %s,
+                            last_event_seq = last_event_seq + 1,
                             updated_at = now()
-                        WHERE task_id = %s
+                        WHERE tenant_id = %s AND task_id = %s
+                        RETURNING last_event_seq
                         """,
-                        (next_status, worker_id, new_epoch, lease_ttl_seconds, lease_ttl_seconds, msg.task_id),
+                        (
+                            next_status,
+                            worker_id,
+                            new_epoch,
+                            lease_ttl_seconds,
+                            lease_ttl_seconds,
+                            Jsonb(execution_entry),
+                            tenant_id,
+                            msg.task_id,
+                        ),
                     )
+                    next_seq = int(cur.fetchone()[0])
+
                     cur.execute(
                         """
                         INSERT INTO inbox (
-                            consumer_name, message_id, task_id, decision, decision_reason, claimed_epoch
+                            consumer_key, message_id, tenant_id, task_id, dispatch_seq,
+                            outcome, outcome_reason, acquired_epoch
                         )
-                        VALUES (%s, %s, %s, 'CLAIMED', NULL, %s)
-                        ON CONFLICT (consumer_name, message_id) DO NOTHING
-                        RETURNING inbox_id
-                        """,
-                        (consumer_name, msg.message_id, msg.task_id, new_epoch),
-                    )
-                    seq = _next_event_seq(cur, msg.task_id)
-                    cur.execute(
-                        """
-                        INSERT INTO events (event_id, task_id, event_seq, event_type, payload)
-                        VALUES (%s, %s, %s, 'TASK_CLAIMED', %s)
+                        VALUES (%s, %s, %s, %s, %s, 'CLAIMED', NULL, %s)
+                        ON CONFLICT (consumer_key, message_id) DO NOTHING
                         """,
                         (
-                            _new_event_id(),
+                            consumer_name,
+                            msg.message_id,
+                            tenant_id,
                             msg.task_id,
-                            seq,
+                            msg.dispatch_seq,
+                            new_epoch,
+                        ),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO event (tenant_id, task_id, event_seq, event_id, type, payload)
+                        VALUES (%s, %s, %s, %s, 'TASK_CLAIMED', %s)
+                        """,
+                        (
+                            tenant_id,
+                            msg.task_id,
+                            next_seq,
+                            _new_event_id(),
                             Jsonb(
                                 {
                                     "owner": worker_id,
@@ -197,13 +246,20 @@ def takeover_task(
                     cur.execute(
                         """
                         INSERT INTO inbox (
-                            consumer_name, message_id, task_id, decision, decision_reason, claimed_epoch
+                            consumer_key, message_id, tenant_id, task_id, dispatch_seq,
+                            outcome, outcome_reason, acquired_epoch
                         )
-                        VALUES (%s, %s, %s, 'IGNORED', %s, NULL)
-                        ON CONFLICT (consumer_name, message_id) DO NOTHING
-                        RETURNING inbox_id
+                        VALUES (%s, %s, %s, %s, %s, 'IGNORED', %s, NULL)
+                        ON CONFLICT (consumer_key, message_id) DO NOTHING
                         """,
-                        (consumer_name, msg.message_id, msg.task_id, ignore_reason),
+                        (
+                            consumer_name,
+                            msg.message_id,
+                            tenant_id,
+                            msg.task_id,
+                            msg.dispatch_seq,
+                            ignore_reason,
+                        ),
                     )
                     result = TakeoverResult(
                         task_id=msg.task_id,
@@ -239,12 +295,13 @@ def renew_lease(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                UPDATE tasks
+                UPDATE task
                 SET lease_expires_at = now() + (%s * interval '1 second'),
                     next_check_at = now() + (%s * interval '1 second'),
                     updated_at = now()
                 WHERE task_id = %s
                   AND status = 'RUNNING'
+                  AND recovery_paused = FALSE
                   AND owner = %s
                   AND epoch = %s
                   AND lease_expires_at > now()
@@ -264,35 +321,39 @@ def record_stage_progress(
     stage_name: str,
     payload: dict[str, Any] | None = None,
 ) -> bool:
-    """Append a stage progress event only if caller still holds a valid lease for this epoch."""
+    """Append a stage progress event while atomically incrementing task.last_event_seq."""
     with conn.transaction():
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT task_id
-                FROM tasks
+                UPDATE task
+                SET last_event_seq = last_event_seq + 1,
+                    updated_at = now()
                 WHERE task_id = %s
                   AND status = 'RUNNING'
+                  AND recovery_paused = FALSE
                   AND owner = %s
                   AND epoch = %s
                   AND lease_expires_at > now()
-                FOR UPDATE
+                RETURNING tenant_id, last_event_seq
                 """,
                 (task_id, owner, epoch),
             )
-            if cur.fetchone() is None:
+            row = cur.fetchone()
+            if row is None:
                 return False
+            tenant_id, next_seq = str(row[0]), int(row[1])
 
-            seq = _next_event_seq(cur, task_id)
             cur.execute(
                 """
-                INSERT INTO events (event_id, task_id, event_seq, event_type, payload)
-                VALUES (%s, %s, %s, 'STAGE_PROGRESS', %s)
+                INSERT INTO event (tenant_id, task_id, event_seq, event_id, type, payload)
+                VALUES (%s, %s, %s, %s, 'STAGE_PROGRESS', %s)
                 """,
                 (
-                    _new_event_id(),
+                    tenant_id,
                     task_id,
-                    seq,
+                    next_seq,
+                    _new_event_id(),
                     Jsonb(
                         {
                             "owner": owner,
@@ -314,8 +375,9 @@ def complete_task(
     epoch: int,
     terminal_status: str = "SUCCEEDED",
     payload: dict[str, Any] | None = None,
+    terminal_reason: str | None = None,
 ) -> bool:
-    """Transition a RUNNING task to a terminal status only when ownership and lease are valid."""
+    """Transition a RUNNING task to a terminal status and advance task.last_event_seq atomically."""
     if terminal_status not in TERMINAL_STATUSES:
         raise ValueError(f"Unsupported terminal_status: {terminal_status}")
 
@@ -323,31 +385,36 @@ def complete_task(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                UPDATE tasks
+                UPDATE task
                 SET status = %s,
+                    terminal_reason = COALESCE(%s, terminal_reason),
+                    last_event_seq = last_event_seq + 1,
                     updated_at = now()
                 WHERE task_id = %s
                   AND status = 'RUNNING'
+                  AND recovery_paused = FALSE
                   AND owner = %s
                   AND epoch = %s
                   AND lease_expires_at > now()
-                RETURNING task_id
+                RETURNING tenant_id, last_event_seq
                 """,
-                (terminal_status, task_id, owner, epoch),
+                (terminal_status, terminal_reason, task_id, owner, epoch),
             )
-            if cur.fetchone() is None:
+            row = cur.fetchone()
+            if row is None:
                 return False
+            tenant_id, next_seq = str(row[0]), int(row[1])
 
-            seq = _next_event_seq(cur, task_id)
             cur.execute(
                 """
-                INSERT INTO events (event_id, task_id, event_seq, event_type, payload)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO event (tenant_id, task_id, event_seq, event_id, type, payload)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 """,
                 (
-                    _new_event_id(),
+                    tenant_id,
                     task_id,
-                    seq,
+                    next_seq,
+                    _new_event_id(),
                     f"TASK_{terminal_status}",
                     Jsonb({"owner": owner, "epoch": epoch, "data": payload or {}}),
                 ),
@@ -500,8 +567,8 @@ def execute_purchase_task(
 ) -> PurchaseExecutionResult:
     """Drive the fixed-version purchase graph under a claimed (owner, epoch) lease.
 
-    Imports the published tasks.checkpoint_ref bundle into this epoch's isolated thread when present,
-    runs T3-T5 inside the purchase node, publishes a new immutable bundle (T6), and converges
+    Imports the published task.valid_snapshot_id bundle into this epoch's isolated thread when present,
+    runs T3-T5 inside the purchase node, publishes a new immutable recovery_snapshot (T6), and converges
     the task to SUCCEEDED when the business operation is confirmed.
     """
     from runtime.core.ledger import ACTIVE_LEDGER_TASK_STATUSES, OwnershipLostError
@@ -519,10 +586,11 @@ def execute_purchase_task(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT status, workflow_version, payload, checkpoint_ref
-                FROM tasks
+                SELECT status, workflow_version, payload, valid_snapshot_id
+                FROM task
                 WHERE task_id = %s
                   AND status = ANY(%s)
+                  AND recovery_paused = FALSE
                   AND owner = %s
                   AND epoch = %s
                   AND lease_expires_at > now()
@@ -534,7 +602,7 @@ def execute_purchase_task(
                 raise OwnershipLostError(
                     f"Cannot execute task={task_id}: ownership/lease invalid for owner={owner}, epoch={epoch}"
                 )
-            _, workflow_version, task_payload, existing_checkpoint_ref = task_row
+            _, workflow_version, task_payload, existing_snapshot_id = task_row
 
     thread_id = epoch_thread_id(task_id, epoch)
     config = {"configurable": {"thread_id": thread_id}}
@@ -558,11 +626,11 @@ def execute_purchase_task(
             "qty": int(task_payload["qty"]),
         }
 
-        if existing_checkpoint_ref:
+        if existing_snapshot_id:
             with open_connection(database_url) as conn:
                 bundle = load_checkpoint_bundle(
                     conn,
-                    bundle_id=existing_checkpoint_ref,
+                    bundle_id=existing_snapshot_id,
                     expected_task_id=task_id,
                     expected_graph_version=workflow_version,
                 )
@@ -577,8 +645,6 @@ def execute_purchase_task(
                 resumed_from_bundle = True
                 graph.invoke(None, config=config)
             else:
-                # Bundle finished earlier (e.g., RECONCILING waiting for final confirmation):
-                # re-invoke safely; write node checks operations/stages and reconciles without duplicating.
                 graph.invoke(initial_state, config=config)
         else:
             graph.invoke(initial_state, config=config)
@@ -587,16 +653,16 @@ def execute_purchase_task(
         values = dict(snapshot.values or {})
         next_nodes = list(snapshot.next or [])
 
-        published_ref = existing_checkpoint_ref
+        published_ref = existing_snapshot_id
         if not skip_publish_bundle:
             new_bundle = build_recovery_bundle(graph=graph, task_id=task_id, epoch=epoch)
             with open_connection(database_url) as conn:
                 ok_pub = publish_checkpoint_bundle(conn, bundle=new_bundle, owner=owner, epoch=epoch)
             if not ok_pub:
                 raise OwnershipLostError(
-                    f"Failed to publish checkpoint bundle for task={task_id}, owner={owner}, epoch={epoch}"
+                    f"Failed to publish recovery snapshot for task={task_id}, owner={owner}, epoch={epoch}"
                 )
-            published_ref = new_bundle.bundle_id
+            published_ref = new_bundle.snapshot_id
 
     op_status = values.get("op_status")
     order_no = values.get("order_no")

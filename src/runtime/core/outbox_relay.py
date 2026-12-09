@@ -18,16 +18,26 @@ from runtime.db import open_connection
 @dataclass(frozen=True)
 class OutboxMessage:
     message_id: str
+    tenant_id: str
     task_id: str
-    op_type: str
+    kind: str
     dispatch_seq: int
     expected_epoch: int
+    execution_batch_id: str
     payload: dict[str, Any]
-    claim_epoch: int
+    claim_generation: int
+
+    @property
+    def op_type(self) -> str:
+        return self.kind
+
+    @property
+    def claim_epoch(self) -> int:
+        return self.claim_generation
 
 
 class KafkaPublisher(Protocol):
-    def publish(self, topic: str, key: bytes, value: bytes) -> None: ...
+    def publish(self, topic: str, key: bytes, value: bytes) -> tuple[int, int] | None: ...
 
 
 class KafkaProducerPublisher:
@@ -46,9 +56,10 @@ class KafkaProducerPublisher:
             retries=3,
         )
 
-    def publish(self, topic: str, key: bytes, value: bytes) -> None:
+    def publish(self, topic: str, key: bytes, value: bytes) -> tuple[int, int]:
         future = self._producer.send(topic, key=key, value=value)
-        future.get(timeout=self._timeout_seconds)
+        metadata = future.get(timeout=self._timeout_seconds)
+        return int(metadata.partition), int(metadata.offset)
 
     def close(self) -> None:
         self._producer.flush(timeout=self._timeout_seconds)
@@ -66,10 +77,13 @@ def serialize_outbox_message(msg: OutboxMessage) -> bytes:
     return json.dumps(
         {
             "event_id": msg.message_id,
+            "tenant_id": msg.tenant_id,
             "task_id": msg.task_id,
-            "op_type": msg.op_type,
+            "kind": msg.kind,
+            "op_type": msg.kind,
             "dispatch_seq": msg.dispatch_seq,
             "expected_epoch": msg.expected_epoch,
+            "execution_batch_id": msg.execution_batch_id,
             "payload": msg.payload,
         },
         sort_keys=True,
@@ -88,7 +102,11 @@ def claim_pending_outbox(
     batch_size: int = 10,
     claim_ttl_seconds: float = 30.0,
 ) -> list[OutboxMessage]:
-    """Claim due PENDING outbox rows in a short transaction using FOR UPDATE SKIP LOCKED."""
+    """Claim due PENDING rows first, then expired CLAIMED rows if batch_size is not filled.
+
+    Splitting into two single-predicate queries guarantees PostgreSQL uses partial indexes
+    idx_outbox_pending_due and idx_outbox_claimed_expired instead of BitmapOr + Sort.
+    """
     with conn.transaction():
         with conn.cursor() as cur:
             cur.execute(
@@ -98,39 +116,80 @@ def claim_pending_outbox(
                     FROM outbox
                     WHERE status = 'PENDING'
                       AND available_at <= now()
-                      AND (claim_expires_at IS NULL OR claim_expires_at <= now())
                     ORDER BY available_at, created_at
                     LIMIT %s
                     FOR UPDATE SKIP LOCKED
                 )
                 UPDATE outbox AS o
-                SET claimed_by = %s,
-                    claim_epoch = o.claim_epoch + 1,
-                    claim_expires_at = now() + (%s * interval '1 second')
+                SET status = 'CLAIMED',
+                    claimed_by = %s,
+                    claim_generation = o.claim_generation + 1,
+                    claim_expires_at = now() + (%s * interval '1 second'),
+                    attempts = o.attempts + 1
                 FROM candidates AS c
                 WHERE o.message_id = c.message_id
                 RETURNING
                     o.message_id,
+                    o.tenant_id,
                     o.task_id,
-                    o.op_type,
+                    o.kind,
                     o.dispatch_seq,
                     o.expected_epoch,
+                    o.execution_batch_id,
                     o.payload,
-                    o.claim_epoch
+                    o.claim_generation
                 """,
                 (batch_size, relay_id, claim_ttl_seconds),
             )
-            rows = cur.fetchall()
+            rows = list(cur.fetchall())
+
+            remaining = batch_size - len(rows)
+            if remaining > 0:
+                cur.execute(
+                    """
+                    WITH expired AS (
+                        SELECT message_id
+                        FROM outbox
+                        WHERE status = 'CLAIMED'
+                          AND claim_expires_at <= now()
+                        ORDER BY claim_expires_at
+                        LIMIT %s
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    UPDATE outbox AS o
+                    SET status = 'CLAIMED',
+                        claimed_by = %s,
+                        claim_generation = o.claim_generation + 1,
+                        claim_expires_at = now() + (%s * interval '1 second'),
+                        attempts = o.attempts + 1
+                    FROM expired AS e
+                    WHERE o.message_id = e.message_id
+                    RETURNING
+                        o.message_id,
+                        o.tenant_id,
+                        o.task_id,
+                        o.kind,
+                        o.dispatch_seq,
+                        o.expected_epoch,
+                        o.execution_batch_id,
+                        o.payload,
+                        o.claim_generation
+                    """,
+                    (remaining, relay_id, claim_ttl_seconds),
+                )
+                rows.extend(cur.fetchall())
 
     return [
         OutboxMessage(
             message_id=row[0],
-            task_id=row[1],
-            op_type=row[2],
-            dispatch_seq=row[3],
-            expected_epoch=row[4],
-            payload=row[5],
-            claim_epoch=row[6],
+            tenant_id=row[1],
+            task_id=row[2],
+            kind=row[3],
+            dispatch_seq=int(row[4]),
+            expected_epoch=int(row[5]),
+            execution_batch_id=row[6],
+            payload=row[7],
+            claim_generation=int(row[8]),
         )
         for row in rows
     ]
@@ -141,23 +200,29 @@ def mark_outbox_sent(
     *,
     message_id: str,
     relay_id: str,
-    claim_epoch: int,
+    claim_generation: int,
+    broker_partition: int | None = None,
+    broker_offset: int | None = None,
 ) -> bool:
-    """Mark an outbox row SENT only if the caller still owns the matching claim_epoch."""
+    """Mark an outbox row SENT only if the caller still owns the matching CLAIMED generation."""
     with conn.transaction():
         with conn.cursor() as cur:
             cur.execute(
                 """
                 UPDATE outbox
                 SET status = 'SENT',
-                    sent_at = now()
+                    sent_at = now(),
+                    claimed_by = NULL,
+                    claim_expires_at = NULL,
+                    broker_partition = %s,
+                    broker_offset = %s
                 WHERE message_id = %s
-                  AND status = 'PENDING'
+                  AND status = 'CLAIMED'
                   AND claimed_by = %s
-                  AND claim_epoch = %s
+                  AND claim_generation = %s
                 RETURNING message_id
                 """,
-                (message_id, relay_id, claim_epoch),
+                (broker_partition, broker_offset, message_id, relay_id, claim_generation),
             )
             return cur.fetchone() is not None
 
@@ -188,11 +253,12 @@ def relay_once(
 
     delivered: list[OutboxMessage] = []
     for msg in claimed:
-        publisher.publish(
+        pub_result = publisher.publish(
             target_topic,
             key=msg.task_id.encode("utf-8"),
             value=serialize_outbox_message(msg),
         )
+        broker_partition, broker_offset = pub_result if pub_result is not None else (None, None)
         if after_kafka_send_hook is not None:
             after_kafka_send_hook(msg)
 
@@ -201,7 +267,9 @@ def relay_once(
                 conn,
                 message_id=msg.message_id,
                 relay_id=relay_id,
-                claim_epoch=msg.claim_epoch,
+                claim_generation=msg.claim_generation,
+                broker_partition=broker_partition,
+                broker_offset=broker_offset,
             ):
                 delivered.append(msg)
 

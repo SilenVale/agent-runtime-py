@@ -32,7 +32,7 @@ UNIT_PRICE_CATALOG: dict[str, int] = {
 }
 
 
-# --- 1. Contracts, Thread Naming & Bundle Digest Helpers ---
+# --- 1. Contracts, Thread Naming & Snapshot Digest Helpers ---
 
 
 def _merge_unique_list(left: list[str] | None, right: list[str] | None) -> list[str]:
@@ -61,17 +61,29 @@ class PurchaseGraphState(TypedDict, total=False):
 
 @dataclass(frozen=True)
 class CheckpointBundle:
-    bundle_id: str
+    snapshot_id: str
     task_id: str
     source_epoch: int
     source_thread_id: str
     graph_version: str
     state_snapshot: dict[str, Any]
-    bundle_hash: str
+    digest: str
+    parent_snapshot_id: str | None = None
+    manifest_ref: str = ""
+    source_checkpoint_ns: str = ""
+    source_checkpoint_id: str = ""
+
+    @property
+    def bundle_id(self) -> str:
+        return self.snapshot_id
+
+    @property
+    def bundle_hash(self) -> str:
+        return self.digest
 
 
 class BundleIntegrityError(Exception):
-    """Raised when a published checkpoint bundle fails task, version, or digest verification."""
+    """Raised when a published recovery_snapshot fails task, version, or digest verification."""
 
 
 def epoch_thread_id(task_id: str, epoch: int) -> str:
@@ -193,7 +205,7 @@ def build_purchase_graph(
     )
 
 
-# --- 3. Immutable Recovery Bundle Export & Ownership-Guarded Publish ---
+# --- 3. Immutable Recovery Snapshot Export & Ownership-Guarded Publish ---
 
 
 def build_recovery_bundle(
@@ -203,14 +215,13 @@ def build_recovery_bundle(
     epoch: int,
     required_confirmed_stages: list[str] | None = None,
 ) -> CheckpointBundle:
-    """Export an immutable, digest-protected recovery bundle from the current epoch's thread."""
+    """Export an immutable, digest-protected recovery_snapshot from the current epoch's thread."""
     source_thread_id = epoch_thread_id(task_id, epoch)
     snapshot = graph.get_state({"configurable": {"thread_id": source_thread_id}})
     values = dict(snapshot.values or {})
     next_nodes = list(snapshot.next or [])
     completed_stages = list(required_confirmed_stages or [])
 
-    # Automatically require stage confirmation if the state claims create_purchase_request succeeded
     if (
         values.get("op_status") == "SUCCEEDED"
         and PURCHASE_STAGE_KEY not in completed_stages
@@ -222,20 +233,26 @@ def build_recovery_bundle(
         "next_nodes": next_nodes,
         "completed_stages": completed_stages,
     }
-    bundle_hash = compute_bundle_hash(
+    digest = compute_bundle_hash(
         task_id=task_id,
         source_epoch=epoch,
         graph_version=PURCHASE_GRAPH_VERSION,
         state_snapshot=state_snapshot,
     )
+    snapshot_id = f"pg:checkpoint:{uuid.uuid4().hex[:16]}"
+    source_cfg = getattr(snapshot, "config", {}) or {}
+    configurable = source_cfg.get("configurable", {}) if isinstance(source_cfg, dict) else {}
     return CheckpointBundle(
-        bundle_id=f"pg:checkpoint:{uuid.uuid4().hex[:16]}",
+        snapshot_id=snapshot_id,
         task_id=task_id,
         source_epoch=epoch,
         source_thread_id=source_thread_id,
         graph_version=PURCHASE_GRAPH_VERSION,
         state_snapshot=state_snapshot,
-        bundle_hash=bundle_hash,
+        digest=digest,
+        manifest_ref=f"pg:manifest:{snapshot_id}",
+        source_checkpoint_ns=str(configurable.get("checkpoint_ns", "")),
+        source_checkpoint_id=str(configurable.get("checkpoint_id", "")),
     )
 
 
@@ -246,7 +263,7 @@ def publish_checkpoint_bundle(
     owner: str,
     epoch: int,
 ) -> bool:
-    """Publish an immutable bundle to tasks.checkpoint_ref only if ownership and required stages are valid."""
+    """Publish an immutable recovery_snapshot to task.valid_snapshot_id after ownership & COMPLETED stage checks."""
     if bundle.source_epoch != epoch:
         return False
 
@@ -256,10 +273,11 @@ def publish_checkpoint_bundle(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT task_id
-                FROM tasks
+                SELECT tenant_id, execution_batch_id, valid_snapshot_id
+                FROM task
                 WHERE task_id = %s
                   AND status = ANY(%s)
+                  AND recovery_paused = FALSE
                   AND owner = %s
                   AND epoch = %s
                   AND lease_expires_at > now()
@@ -267,56 +285,72 @@ def publish_checkpoint_bundle(
                 """,
                 (bundle.task_id, list(ACTIVE_LEDGER_TASK_STATUSES), owner, epoch),
             )
-            if cur.fetchone() is None:
+            task_row = cur.fetchone()
+            if task_row is None:
                 return False
+            tenant_id, execution_batch_id, parent_snapshot_id = (
+                str(task_row[0]),
+                str(task_row[1]),
+                task_row[2],
+            )
 
-            # R07 guard: every write stage claimed by the bundle must already be CONFIRMED in stages
+            # R07 guard: every write stage claimed by the snapshot must already be COMPLETED in task_stage
             if required_stages:
                 cur.execute(
                     """
-                    SELECT stage_key
-                    FROM stages
-                    WHERE task_id = %s
-                      AND status = 'CONFIRMED'
-                      AND stage_key = ANY(%s)
+                    SELECT node_key
+                    FROM task_stage
+                    WHERE tenant_id = %s
+                      AND task_id = %s
+                      AND status = 'COMPLETED'
+                      AND node_key = ANY(%s)
                     """,
-                    (bundle.task_id, required_stages),
+                    (tenant_id, bundle.task_id, required_stages),
                 )
-                confirmed = {row[0] for row in cur.fetchall()}
-                if not set(required_stages).issubset(confirmed):
+                completed = {row[0] for row in cur.fetchall()}
+                if not set(required_stages).issubset(completed):
                     return False
 
             cur.execute(
                 """
-                INSERT INTO checkpoint_bundles (
-                    bundle_id, task_id, source_epoch, source_thread_id,
-                    graph_version, state_snapshot, bundle_hash
+                INSERT INTO recovery_snapshot (
+                    tenant_id, task_id, snapshot_id, parent_snapshot_id,
+                    source_epoch, source_execution_batch_id, source_thread_id,
+                    source_checkpoint_ns, source_checkpoint_id,
+                    manifest_ref, digest, graph_version, snapshot_format_version,
+                    state_snapshot
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'v1', %s)
                 """,
                 (
-                    bundle.bundle_id,
+                    tenant_id,
                     bundle.task_id,
+                    bundle.snapshot_id,
+                    parent_snapshot_id,
                     bundle.source_epoch,
+                    execution_batch_id,
                     bundle.source_thread_id,
+                    bundle.source_checkpoint_ns,
+                    bundle.source_checkpoint_id,
+                    bundle.manifest_ref,
+                    bundle.digest,
                     bundle.graph_version,
                     Jsonb(bundle.state_snapshot),
-                    bundle.bundle_hash,
                 ),
             )
             cur.execute(
                 """
-                UPDATE tasks
-                SET checkpoint_ref = %s,
+                UPDATE task
+                SET valid_snapshot_id = %s,
                     updated_at = now()
-                WHERE task_id = %s
+                WHERE tenant_id = %s AND task_id = %s
                 """,
-                (bundle.bundle_id, bundle.task_id),
+                (bundle.snapshot_id, tenant_id, bundle.task_id),
             )
             return True
 
 
-# --- 4. Bundle Integrity Verification & New-Epoch Thread Import ---
+# --- 4. Snapshot Integrity Verification & New-Epoch Thread Import ---
 
 
 def load_checkpoint_bundle(
@@ -326,47 +360,53 @@ def load_checkpoint_bundle(
     expected_task_id: str,
     expected_graph_version: str = PURCHASE_GRAPH_VERSION,
 ) -> CheckpointBundle:
-    """Load a published bundle and strictly verify task ownership, graph version, and SHA-256 digest."""
+    """Load a published recovery_snapshot and verify task ownership, graph version, and SHA-256 digest."""
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT
-                bundle_id, task_id, source_epoch, source_thread_id,
-                graph_version, state_snapshot, bundle_hash
-            FROM checkpoint_bundles
-            WHERE bundle_id = %s
+                snapshot_id, task_id, parent_snapshot_id,
+                source_epoch, source_thread_id,
+                source_checkpoint_ns, source_checkpoint_id,
+                manifest_ref, digest, graph_version, state_snapshot
+            FROM recovery_snapshot
+            WHERE snapshot_id = %s
             """,
             (bundle_id,),
         )
         row = cur.fetchone()
         if row is None:
-            raise BundleIntegrityError(f"Checkpoint bundle '{bundle_id}' not found")
+            raise BundleIntegrityError(f"Recovery snapshot '{bundle_id}' not found")
 
     bundle = CheckpointBundle(
-        bundle_id=row[0],
+        snapshot_id=row[0],
         task_id=row[1],
-        source_epoch=int(row[2]),
-        source_thread_id=row[3],
-        graph_version=row[4],
-        state_snapshot=row[5],
-        bundle_hash=row[6],
+        parent_snapshot_id=row[2],
+        source_epoch=int(row[3]),
+        source_thread_id=row[4],
+        source_checkpoint_ns=row[5],
+        source_checkpoint_id=row[6],
+        manifest_ref=row[7],
+        digest=row[8],
+        graph_version=row[9],
+        state_snapshot=row[10],
     )
     if bundle.task_id != expected_task_id:
         raise BundleIntegrityError(
-            f"Bundle '{bundle_id}' belongs to task '{bundle.task_id}', expected '{expected_task_id}'"
+            f"Snapshot '{bundle_id}' belongs to task '{bundle.task_id}', expected '{expected_task_id}'"
         )
     if bundle.graph_version != expected_graph_version:
         raise BundleIntegrityError(
-            f"Bundle '{bundle_id}' version '{bundle.graph_version}' != expected '{expected_graph_version}'"
+            f"Snapshot '{bundle_id}' version '{bundle.graph_version}' != expected '{expected_graph_version}'"
         )
-    actual_hash = compute_bundle_hash(
+    actual_digest = compute_bundle_hash(
         task_id=bundle.task_id,
         source_epoch=bundle.source_epoch,
         graph_version=bundle.graph_version,
         state_snapshot=bundle.state_snapshot,
     )
-    if actual_hash != bundle.bundle_hash:
-        raise BundleIntegrityError(f"Bundle '{bundle_id}' digest mismatch")
+    if actual_digest != bundle.digest:
+        raise BundleIntegrityError(f"Snapshot '{bundle_id}' digest mismatch")
 
     return bundle
 
@@ -378,23 +418,19 @@ def import_bundle_to_epoch_thread(
     new_owner: str,
     new_epoch: int,
 ) -> str:
-    """Import a verified immutable bundle into a fresh per-epoch thread without reading the old thread."""
+    """Import a verified immutable recovery_snapshot into a fresh per-epoch thread without reading the old thread."""
     target_thread_id = epoch_thread_id(bundle.task_id, new_epoch)
     imported_values = dict(bundle.state_snapshot["values"])
     imported_values["owner"] = new_owner
     imported_values["epoch"] = new_epoch
 
     next_nodes: list[str] = list(bundle.state_snapshot.get("next_nodes", []))
-    # If the bundle stopped after read-only branches (before create_purchase_request),
-    # seed state as if the read-only branches completed so execution resumes at create_purchase_request.
     if next_nodes == ["create_purchase_request"]:
-        as_node = "quote"
         graph.update_state(
             {"configurable": {"thread_id": target_thread_id}},
             imported_values,
-            as_node=as_node,
+            as_node="quote",
         )
-        # Also mark compliance_check join edge satisfied by updating via compliance_check with empty delta
         graph.update_state(
             {"configurable": {"thread_id": target_thread_id}},
             {"compliance_ok": imported_values.get("compliance_ok", True)},

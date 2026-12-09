@@ -66,19 +66,19 @@ def ensure_all_migrations(conn: psycopg.Connection) -> None:
 
 
 def cleanup_benchmark_data(conn: psycopg.Connection, *, prefix: str = "bench_pr4_") -> int:
-    """Remove all seeded benchmark rows matching `prefix` from events, outbox, and tasks."""
+    """Remove all seeded benchmark rows matching `prefix` from event, outbox, and task."""
     with conn.transaction():
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT task_id FROM tasks WHERE task_id LIKE %s",
+                "SELECT task_id FROM task WHERE task_id LIKE %s",
                 (f"{prefix}%",),
             )
             task_ids = [row[0] for row in cur.fetchall()]
             if not task_ids:
                 return 0
-            cur.execute("DELETE FROM events WHERE task_id = ANY(%s)", (task_ids,))
+            cur.execute("DELETE FROM event WHERE task_id = ANY(%s)", (task_ids,))
             cur.execute("DELETE FROM outbox WHERE task_id = ANY(%s)", (task_ids,))
-            cur.execute("DELETE FROM tasks WHERE task_id = ANY(%s)", (task_ids,))
+            cur.execute("DELETE FROM task WHERE task_id = ANY(%s)", (task_ids,))
             return len(task_ids)
 
 
@@ -102,14 +102,14 @@ def seed_benchmark_data(
             # 1. Historical terminal tasks (SUCCEEDED)
             cur.execute(
                 """
-                INSERT INTO tasks (
-                    task_id, tenant_id, actor_id, idempotency_key, request_hash,
-                    workflow_name, payload, status, epoch, dispatch_seq,
+                INSERT INTO task (
+                    tenant_id, task_id, actor_id, idempotency_key, request_digest,
+                    workflow_name, payload, status, epoch, dispatch_seq, last_event_seq,
                     budget_limit, budget_used, owner, lease_expires_at, next_check_at
                 )
                 SELECT
-                    %s || 'hist_' || g,
                     'tenant_bench',
+                    %s || 'hist_' || g,
                     'actor_bench',
                     %s || 'idem_hist_' || g,
                     md5(g::text),
@@ -118,6 +118,7 @@ def seed_benchmark_data(
                     'SUCCEEDED',
                     1,
                     1,
+                    2,
                     10000,
                     1000,
                     'worker-hist',
@@ -132,34 +133,39 @@ def seed_benchmark_data(
             cur.execute(
                 """
                 INSERT INTO outbox (
-                    message_id, task_id, op_type, dispatch_seq, expected_epoch,
-                    payload, status, available_at, claimed_by, claim_epoch, sent_at
+                    message_id, tenant_id, task_id, kind, topic, partition_key,
+                    dispatch_seq, expected_epoch, execution_batch_id,
+                    payload, status, available_at, claim_generation, sent_at
                 )
                 SELECT
                     %s || 'msg_hist_' || g,
+                    'tenant_bench',
                     %s || 'hist_' || g,
                     'START',
+                    'task-dispatch',
+                    %s || 'hist_' || g,
                     1,
                     0,
+                    'batch-default',
                     jsonb_build_object('task_id', %s || 'hist_' || g),
                     'SENT',
                     now() - interval '1 day',
-                    'relay-hist',
                     1,
                     now() - interval '1 day'
                 FROM generate_series(1, %s) AS g
                 """,
-                (prefix, prefix, prefix, history_tasks),
+                (prefix, prefix, prefix, prefix, history_tasks),
             )
 
             # 3. Historical events (2 per historical task)
             cur.execute(
                 """
-                INSERT INTO events (event_id, task_id, event_seq, event_type, payload)
+                INSERT INTO event (tenant_id, task_id, event_seq, event_id, type, payload)
                 SELECT
-                    %s || 'evt_hist_' || g || '_' || s,
+                    'tenant_bench',
                     %s || 'hist_' || g,
                     s,
+                    %s || 'evt_hist_' || g || '_' || s,
                     CASE WHEN s = 1 THEN 'TASK_ACCEPTED' ELSE 'TASK_SUCCEEDED' END,
                     jsonb_build_object('seq', s)
                 FROM generate_series(1, %s) AS g
@@ -171,20 +177,21 @@ def seed_benchmark_data(
             # 4. Small set of due RUNNING tasks (expired leases for recovery scan)
             cur.execute(
                 """
-                INSERT INTO tasks (
-                    task_id, tenant_id, actor_id, idempotency_key, request_hash,
-                    workflow_name, payload, status, epoch, dispatch_seq,
+                INSERT INTO task (
+                    tenant_id, task_id, actor_id, idempotency_key, request_digest,
+                    workflow_name, payload, status, epoch, dispatch_seq, last_event_seq,
                     budget_limit, budget_used, owner, lease_expires_at, next_check_at
                 )
                 SELECT
-                    %s || 'due_' || g,
                     'tenant_bench',
+                    %s || 'due_' || g,
                     'actor_bench',
                     %s || 'idem_due_' || g,
                     md5('due_' || g::text),
                     'purchase_request',
                     jsonb_build_object('sku', 'DOCK-01', 'qty', 2),
                     'RUNNING',
+                    1,
                     1,
                     1,
                     10000,
@@ -201,46 +208,52 @@ def seed_benchmark_data(
             cur.execute(
                 """
                 INSERT INTO outbox (
-                    message_id, task_id, op_type, dispatch_seq, expected_epoch,
+                    message_id, tenant_id, task_id, kind, topic, partition_key,
+                    dispatch_seq, expected_epoch, execution_batch_id,
                     payload, status, available_at
                 )
                 SELECT
                     %s || 'msg_due_' || g,
+                    'tenant_bench',
                     %s || 'due_' || g,
                     'RECOVER',
+                    'task-dispatch',
+                    %s || 'due_' || g,
                     2,
                     1,
+                    'batch-default',
                     jsonb_build_object('task_id', %s || 'due_' || g),
                     'PENDING',
                     now() - (g * interval '1 second')
                 FROM generate_series(1, %s) AS g
                 """,
-                (prefix, prefix, prefix, active_pending_outbox),
+                (prefix, prefix, prefix, prefix, active_pending_outbox),
             )
 
             # 6. Target task with continuous events for SSE cursor replay
             cur.execute(
                 """
-                INSERT INTO tasks (
-                    task_id, tenant_id, actor_id, idempotency_key, request_hash,
-                    workflow_name, payload, status, epoch, dispatch_seq,
+                INSERT INTO task (
+                    tenant_id, task_id, actor_id, idempotency_key, request_digest,
+                    workflow_name, payload, status, epoch, dispatch_seq, last_event_seq,
                     budget_limit, budget_used
                 )
                 VALUES (
-                    %s, 'tenant_bench', 'actor_bench', %s, md5('sse_target'),
+                    'tenant_bench', %s, 'actor_bench', %s, md5('sse_target'),
                     'purchase_request', '{"sku":"DOCK-01","qty":3}'::jsonb,
-                    'SUCCEEDED', 1, 1, 10000, 990
+                    'SUCCEEDED', 1, 1, %s, 10000, 990
                 )
                 """,
-                (sse_target_task_id, f"{prefix}idem_sse_target"),
+                (sse_target_task_id, f"{prefix}idem_sse_target", sse_event_count),
             )
             cur.execute(
                 """
-                INSERT INTO events (event_id, task_id, event_seq, event_type, payload)
+                INSERT INTO event (tenant_id, task_id, event_seq, event_id, type, payload)
                 SELECT
-                    %s || 'evt_sse_' || s,
+                    'tenant_bench',
                     %s,
                     s,
+                    %s || 'evt_sse_' || s,
                     CASE
                         WHEN s = 1 THEN 'TASK_ACCEPTED'
                         WHEN s = %s THEN 'TASK_SUCCEEDED'
@@ -249,15 +262,14 @@ def seed_benchmark_data(
                     jsonb_build_object('step', s)
                 FROM generate_series(1, %s) AS s
                 """,
-                (prefix, sse_target_task_id, sse_event_count, sse_event_count),
+                (sse_target_task_id, prefix, sse_event_count, sse_event_count),
             )
 
-    # Refresh planner statistics so PostgreSQL chooses partial/composite indexes accurately
     with conn.transaction():
         with conn.cursor() as cur:
-            cur.execute("ANALYZE tasks")
+            cur.execute("ANALYZE task")
             cur.execute("ANALYZE outbox")
-            cur.execute("ANALYZE events")
+            cur.execute("ANALYZE event")
 
     return sse_target_task_id
 
@@ -318,7 +330,6 @@ def run_explain_suite(
             FROM outbox
             WHERE status = 'PENDING'
               AND available_at <= now()
-              AND (claim_expires_at IS NULL OR claim_expires_at <= now())
             ORDER BY available_at, created_at
             LIMIT 10
             FOR UPDATE SKIP LOCKED
@@ -327,11 +338,12 @@ def run_explain_suite(
     q2 = _explain_query(
         conn,
         name="2. Recovery expired-lease scan (FOR UPDATE SKIP LOCKED)",
-        expected_index="idx_tasks_running_due",
+        expected_index="idx_task_running_due",
         sql="""
             SELECT task_id, epoch, dispatch_seq
-            FROM tasks
+            FROM task
             WHERE status = 'RUNNING'
+              AND recovery_paused = FALSE
               AND next_check_at <= now()
               AND lease_expires_at <= now()
             ORDER BY next_check_at, task_id
@@ -342,10 +354,10 @@ def run_explain_suite(
     q3 = _explain_query(
         conn,
         name="3. SSE cursor replay (event_seq > after)",
-        expected_index="uq_events_task_seq",
+        expected_index="uq_event_task_seq",
         sql="""
-            SELECT event_id, task_id, event_seq, event_type, payload, created_at
-            FROM events
+            SELECT event_id, task_id, event_seq, type, payload, created_at
+            FROM event
             WHERE task_id = %s
               AND event_seq > %s
             ORDER BY event_seq ASC

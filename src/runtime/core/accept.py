@@ -10,6 +10,8 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
+from runtime.config import get_dispatch_topic
+
 
 class IdempotencyConflictError(Exception):
     """Raised when the same (tenant_id, actor_id, idempotency_key) is reused with different parameters."""
@@ -75,15 +77,13 @@ def accept_task(
 ) -> AcceptOutcome:
     """Execute T1 idempotent task acceptance in a single short PostgreSQL transaction.
 
-    1. Claim first-write ownership with INSERT ... ON CONFLICT DO NOTHING RETURNING.
-    2. If claimed, insert initial Event (event_seq=1) and START Outbox (dispatch_seq=1, expected_epoch=0)
+    1. Claim first-write ownership with INSERT INTO task ... ON CONFLICT DO NOTHING RETURNING.
+    2. If claimed, insert initial event (event_seq=1) and START outbox (dispatch_seq=1, expected_epoch=0)
        within the same transaction.
-    3. If conflicted, SELECT the committed row under READ COMMITTED and compare request_hash:
-       - same hash -> return original task_id (created=False)
-       - different hash -> raise IdempotencyConflictError
+    3. If conflicted, SELECT the committed row under READ COMMITTED and compare request_digest.
     4. Trigger optional after_commit_hook only after COMMIT completes.
     """
-    request_hash = compute_request_hash(
+    request_digest = compute_request_hash(
         workflow_name=req.workflow_name,
         workflow_version=req.workflow_version,
         payload=req.payload,
@@ -92,41 +92,51 @@ def accept_task(
     candidate_task_id = _new_id("t")
     event_id = _new_id("evt")
     message_id = _new_id("msg")
+    run_versions = {
+        "graph": req.workflow_name,
+        "graph_version": req.workflow_version,
+    }
+    dispatch_topic = get_dispatch_topic()
 
     with conn.transaction():
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO tasks (
-                    task_id,
+                INSERT INTO task (
                     tenant_id,
+                    task_id,
                     actor_id,
                     idempotency_key,
-                    request_hash,
+                    request_digest,
                     workflow_name,
                     workflow_version,
+                    run_versions,
                     payload,
                     status,
                     epoch,
+                    execution_batch_id,
+                    recovery_paused,
                     dispatch_seq,
+                    last_event_seq,
                     budget_limit,
                     budget_used
                 )
                 VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s,
-                    'ACCEPTED', 0, 1, %s, 0
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    'ACCEPTED', 0, 'batch-default', FALSE, 1, 1, %s, 0
                 )
                 ON CONFLICT (tenant_id, actor_id, idempotency_key) DO NOTHING
                 RETURNING task_id, status
                 """,
                 (
-                    candidate_task_id,
                     req.tenant_id,
+                    candidate_task_id,
                     req.actor_id,
                     req.idempotency_key,
-                    request_hash,
+                    request_digest,
                     req.workflow_name,
                     req.workflow_version,
+                    Jsonb(run_versions),
                     Jsonb(req.payload),
                     req.budget_limit,
                 ),
@@ -137,19 +147,27 @@ def accept_task(
                 task_id, status = inserted
                 cur.execute(
                     """
-                    INSERT INTO events (event_id, task_id, event_seq, event_type, payload)
-                    VALUES (%s, %s, 1, 'TASK_ACCEPTED', %s)
+                    INSERT INTO event (tenant_id, task_id, event_seq, event_id, type, payload)
+                    VALUES (%s, %s, 1, %s, 'TASK_ACCEPTED', %s)
                     """,
-                    (event_id, task_id, Jsonb({"status": status})),
+                    (req.tenant_id, task_id, event_id, Jsonb({"status": status})),
                 )
                 cur.execute(
                     """
                     INSERT INTO outbox (
-                        message_id, task_id, op_type, dispatch_seq, expected_epoch, payload, status
+                        message_id, tenant_id, task_id, kind, topic, partition_key,
+                        dispatch_seq, expected_epoch, execution_batch_id, payload, status
                     )
-                    VALUES (%s, %s, 'START', 1, 0, %s, 'PENDING')
+                    VALUES (%s, %s, %s, 'START', %s, %s, 1, 0, 'batch-default', %s, 'PENDING')
                     """,
-                    (message_id, task_id, Jsonb({"task_id": task_id})),
+                    (
+                        message_id,
+                        req.tenant_id,
+                        task_id,
+                        dispatch_topic,
+                        task_id,
+                        Jsonb({"task_id": task_id}),
+                    ),
                 )
                 if before_commit_hook is not None:
                     before_commit_hook()
@@ -157,8 +175,8 @@ def accept_task(
             else:
                 cur.execute(
                     """
-                    SELECT task_id, request_hash, status
-                    FROM tasks
+                    SELECT task_id, request_digest, status
+                    FROM task
                     WHERE tenant_id = %s AND actor_id = %s AND idempotency_key = %s
                     """,
                     (req.tenant_id, req.actor_id, req.idempotency_key),
@@ -166,8 +184,8 @@ def accept_task(
                 existing = cur.fetchone()
                 if existing is None:
                     raise RuntimeError("Idempotency conflict occurred but existing task row was not found")
-                existing_task_id, existing_hash, existing_status = existing
-                if existing_hash != request_hash:
+                existing_task_id, existing_digest, existing_status = existing
+                if existing_digest != request_digest:
                     raise IdempotencyConflictError(
                         task_id=existing_task_id,
                         idempotency_key=req.idempotency_key,
