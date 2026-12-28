@@ -29,16 +29,25 @@ class TaskSnapshot:
     task_id: str
     status: str
     epoch: int
-    result_ref: str | None
-    checkpoint_ref: str | None
+    final_result_ref: str | None
+    valid_snapshot_id: str | None
+    last_event_seq: int
     is_terminal: bool
+
+    @property
+    def result_ref(self) -> str | None:
+        return self.final_result_ref
+
+    @property
+    def checkpoint_ref(self) -> str | None:
+        return self.valid_snapshot_id
 
 
 def _new_event_id() -> str:
     return f"evt_{uuid.uuid4().hex[:16]}"
 
 
-# --- 2. Row-Locked Monotonic event_seq Allocation ---
+# --- 2. Row-Locked Monotonic event_seq Allocation via task.last_event_seq ---
 
 
 def append_task_event(
@@ -47,30 +56,49 @@ def append_task_event(
     task_id: str,
     event_type: str,
     payload: dict[str, Any] | None = None,
+    node_execution_id: str | None = None,
+    operation_id: str | None = None,
 ) -> TaskEvent:
-    """Lock the parent tasks row (FOR UPDATE), allocate the next event_seq, and insert the event."""
+    """Lock the parent task row, atomically increment task.last_event_seq, and insert into event."""
     event_id = _new_event_id()
     body = payload or {}
 
     with conn.transaction():
         with conn.cursor() as cur:
-            cur.execute("SELECT task_id FROM tasks WHERE task_id = %s FOR UPDATE", (task_id,))
-            if cur.fetchone() is None:
-                raise LookupError(f"Task '{task_id}' not found")
-
             cur.execute(
-                "SELECT COALESCE(MAX(event_seq), 0) + 1 FROM events WHERE task_id = %s",
+                """
+                UPDATE task
+                SET last_event_seq = last_event_seq + 1,
+                    updated_at = now()
+                WHERE task_id = %s
+                RETURNING tenant_id, last_event_seq
+                """,
                 (task_id,),
             )
-            next_seq = int(cur.fetchone()[0])
+            task_row = cur.fetchone()
+            if task_row is None:
+                raise LookupError(f"Task '{task_id}' not found")
+            tenant_id, next_seq = str(task_row[0]), int(task_row[1])
 
             cur.execute(
                 """
-                INSERT INTO events (event_id, task_id, event_seq, event_type, payload)
-                VALUES (%s, %s, %s, %s, %s)
-                RETURNING event_id, task_id, event_seq, event_type, payload, created_at
+                INSERT INTO event (
+                    tenant_id, task_id, event_seq, event_id, type, payload,
+                    node_execution_id, operation_id
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING event_id, task_id, event_seq, type, payload, created_at
                 """,
-                (event_id, task_id, next_seq, event_type, Jsonb(body)),
+                (
+                    tenant_id,
+                    task_id,
+                    next_seq,
+                    event_id,
+                    event_type,
+                    Jsonb(body),
+                    node_execution_id,
+                    operation_id,
+                ),
             )
             row = cur.fetchone()
 
@@ -103,8 +131,8 @@ def fetch_events_after(
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT event_id, task_id, event_seq, event_type, payload, created_at
-            FROM events
+            SELECT event_id, task_id, event_seq, type, payload, created_at
+            FROM event
             WHERE task_id = %s
               AND event_seq > %s
             ORDER BY event_seq ASC
@@ -132,8 +160,8 @@ def get_task_snapshot(conn: psycopg.Connection, *, task_id: str) -> TaskSnapshot
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT task_id, status, epoch, result_ref, checkpoint_ref
-            FROM tasks
+            SELECT task_id, status, epoch, final_result_ref, valid_snapshot_id, last_event_seq
+            FROM task
             WHERE task_id = %s
             """,
             (task_id,),
@@ -147,7 +175,8 @@ def get_task_snapshot(conn: psycopg.Connection, *, task_id: str) -> TaskSnapshot
         task_id=row[0],
         status=status,
         epoch=int(row[2]),
-        result_ref=row[3],
-        checkpoint_ref=row[4],
+        final_result_ref=row[3],
+        valid_snapshot_id=row[4],
+        last_event_seq=int(row[5]),
         is_terminal=status in TERMINAL_TASK_STATUSES,
     )

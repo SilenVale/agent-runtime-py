@@ -60,15 +60,15 @@ def _cleanup_by_prefix(prefix: str) -> None:
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT task_id FROM tasks WHERE idempotency_key LIKE %s",
+                    "SELECT task_id FROM task WHERE idempotency_key LIKE %s",
                     (f"{prefix}%",),
                 )
                 task_ids = [row[0] for row in cur.fetchall()]
                 if task_ids:
                     cur.execute("DELETE FROM inbox WHERE task_id = ANY(%s)", (task_ids,))
-                    cur.execute("DELETE FROM events WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM event WHERE task_id = ANY(%s)", (task_ids,))
                     cur.execute("DELETE FROM outbox WHERE task_id = ANY(%s)", (task_ids,))
-                    cur.execute("DELETE FROM tasks WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM task WHERE task_id = ANY(%s)", (task_ids,))
 
 
 def _poll_until(
@@ -127,15 +127,15 @@ def test_r02_outbox_ack_loss_redelivers_same_message_id_and_inbox_dedups(
         orig_msg = sent_before_crash[0]
         assert orig_msg.task_id == accepted.task_id
 
-        # Outbox must still be PENDING after the crash; expire its claim lease to trigger redelivery
+        # Outbox must remain CLAIMED after the crash; expire its claim lease to trigger redelivery
         with open_connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT status, claim_epoch FROM outbox WHERE message_id = %s",
+                        "SELECT status, claim_generation FROM outbox WHERE message_id = %s",
                         (orig_msg.message_id,),
                     )
-                    assert cur.fetchone() == ("PENDING", 1)
+                    assert cur.fetchone() == ("CLAIMED", 1)
                     cur.execute(
                         "UPDATE outbox SET claim_expires_at = now() - interval '2 seconds' WHERE message_id = %s",
                         (orig_msg.message_id,),
@@ -148,16 +148,27 @@ def test_r02_outbox_ack_loss_redelivers_same_message_id_and_inbox_dedups(
         )
         assert len(redelivered) == 1
         assert redelivered[0].message_id == orig_msg.message_id
-        assert redelivered[0].claim_epoch == 2
+        assert redelivered[0].claim_generation == 2
 
     with open_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT status, claimed_by, claim_epoch, sent_at FROM outbox WHERE message_id = %s",
+                """
+                SELECT status, claimed_by, claim_generation, sent_at, broker_partition, broker_offset
+                FROM outbox
+                WHERE message_id = %s
+                """,
                 (orig_msg.message_id,),
             )
             row = cur.fetchone()
-            assert row[0] == "SENT" and row[1] == "relay-2" and row[2] == 2 and row[3] is not None
+            assert (
+                row[0] == "SENT"
+                and row[1] is None
+                and row[2] == 2
+                and row[3] is not None
+                and row[4] is not None
+                and row[5] is not None
+            )
 
     # Worker consumes both copies with identical message_id: first claims, second deduplicates via Inbox
     with WorkerConsumer(
@@ -177,10 +188,10 @@ def test_r02_outbox_ack_loss_redelivers_same_message_id_and_inbox_dedups(
 
     with open_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT status, owner, epoch FROM tasks WHERE task_id = %s", (accepted.task_id,))
-            assert cur.fetchone() == ("RUNNING", "worker-r02", 1)
+            cur.execute("SELECT status, owner, epoch, last_event_seq FROM task WHERE task_id = %s", (accepted.task_id,))
+            assert cur.fetchone() == ("RUNNING", "worker-r02", 1, 2)
             cur.execute(
-                "SELECT count(*) FROM events WHERE task_id = %s AND event_type = 'TASK_CLAIMED'",
+                "SELECT count(*) FROM event WHERE task_id = %s AND type = 'TASK_CLAIMED'",
                 (accepted.task_id,),
             )
             assert cur.fetchone()[0] == 1
@@ -227,7 +238,7 @@ def test_r03_t2_and_offset_crash_boundaries(test_env: Pr2TestEnv) -> None:
 
     with open_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT status, owner, epoch FROM tasks WHERE task_id = %s", (t_before.task_id,))
+            cur.execute("SELECT status, owner, epoch FROM task WHERE task_id = %s", (t_before.task_id,))
             assert cur.fetchone() == ("ACCEPTED", None, 0)
             cur.execute("SELECT count(*) FROM inbox WHERE task_id = %s", (t_before.task_id,))
             assert cur.fetchone()[0] == 0
@@ -282,7 +293,7 @@ def test_r03_t2_and_offset_crash_boundaries(test_env: Pr2TestEnv) -> None:
     # T2 already committed in PG even though Kafka offset was not committed
     with open_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT status, owner, epoch FROM tasks WHERE task_id = %s", (t_after.task_id,))
+            cur.execute("SELECT status, owner, epoch FROM task WHERE task_id = %s", (t_after.task_id,))
             assert cur.fetchone() == ("RUNNING", "worker-crash-after", 1)
 
     with WorkerConsumer(
@@ -366,7 +377,7 @@ def test_r04_stale_worker_return_all_writes_rejected(test_env: Pr2TestEnv) -> No
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    UPDATE tasks
+                    UPDATE task
                     SET lease_expires_at = now() - interval '2 seconds',
                         next_check_at = now() - interval '2 seconds'
                     WHERE task_id = %s
@@ -384,7 +395,7 @@ def test_r04_stale_worker_return_all_writes_rejected(test_env: Pr2TestEnv) -> No
     # Recovery controller only advances dispatch_seq; epoch remains 1 until Worker B takes over
     with open_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT status, owner, epoch, dispatch_seq FROM tasks WHERE task_id = %s", (accepted.task_id,))
+            cur.execute("SELECT status, owner, epoch, dispatch_seq FROM task WHERE task_id = %s", (accepted.task_id,))
             assert cur.fetchone() == ("RUNNING", "worker-a", 1, 2)
 
     # Step 3: Relay RECOVER -> Worker B takes over (epoch: 1 -> 2, owner=worker-b)
@@ -473,17 +484,17 @@ def test_r04_stale_worker_return_all_writes_rejected(test_env: Pr2TestEnv) -> No
             is True
         )
 
-        # Final PG audit: owner=worker-b, epoch=2, dispatch_seq=2, SUCCEEDED, no stale events from worker-a
+        # Final PG audit: owner=worker-b, epoch=2, dispatch_seq=2, SUCCEEDED, last_event_seq=5
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT status, owner, epoch, dispatch_seq FROM tasks WHERE task_id = %s",
+                "SELECT status, owner, epoch, dispatch_seq, last_event_seq FROM task WHERE task_id = %s",
                 (accepted.task_id,),
             )
-            assert cur.fetchone() == ("SUCCEEDED", "worker-b", 2, 2)
+            assert cur.fetchone() == ("SUCCEEDED", "worker-b", 2, 2, 5)
             cur.execute(
                 """
-                SELECT event_seq, event_type, payload
-                FROM events
+                SELECT event_seq, type, payload
+                FROM event
                 WHERE task_id = %s
                 ORDER BY event_seq
                 """,

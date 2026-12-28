@@ -63,7 +63,7 @@ def _cleanup_by_prefix(prefix: str) -> None:
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT task_id FROM tasks WHERE idempotency_key LIKE %s OR task_id LIKE %s",
+                    "SELECT task_id FROM task WHERE idempotency_key LIKE %s OR task_id LIKE %s",
                     (f"{prefix}%", f"{prefix}%"),
                 )
                 task_ids = [row[0] for row in cur.fetchall()]
@@ -71,17 +71,17 @@ def _cleanup_by_prefix(prefix: str) -> None:
                     for tid in task_ids:
                         for tbl in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
                             cur.execute(f"DELETE FROM {tbl} WHERE thread_id LIKE %s", (f"{tid}:%",))
-                    cur.execute("SELECT operation_id FROM operations WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("SELECT operation_id FROM operation WHERE task_id = ANY(%s)", (task_ids,))
                     op_ids = [row[0] for row in cur.fetchall()]
                     if op_ids:
                         cur.execute("DELETE FROM purchase_orders WHERE operation_id = ANY(%s)", (op_ids,))
-                    cur.execute("DELETE FROM stages WHERE task_id = ANY(%s)", (task_ids,))
-                    cur.execute("DELETE FROM operations WHERE task_id = ANY(%s)", (task_ids,))
-                    cur.execute("DELETE FROM checkpoint_bundles WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM operation WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM task_stage WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM recovery_snapshot WHERE task_id = ANY(%s)", (task_ids,))
                     cur.execute("DELETE FROM inbox WHERE task_id = ANY(%s)", (task_ids,))
-                    cur.execute("DELETE FROM events WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM event WHERE task_id = ANY(%s)", (task_ids,))
                     cur.execute("DELETE FROM outbox WHERE task_id = ANY(%s)", (task_ids,))
-                    cur.execute("DELETE FROM tasks WHERE task_id = ANY(%s)", (task_ids,))
+                    cur.execute("DELETE FROM task WHERE task_id = ANY(%s)", (task_ids,))
 
 
 def _parse_sse_frames(body: str) -> list[dict[str, Any]]:
@@ -206,7 +206,8 @@ def test_s01_cross_replica_sse_replay_dedup_and_terminal_snapshot(test_prefix: s
     with open_connection() as conn:
         snap = get_task_snapshot(conn, task_id=task_id)
     assert snap is not None and snap.is_terminal is True
-    assert snap.status == "SUCCEEDED" and snap.result_ref == exec_res.order_no
+    assert snap.status == "SUCCEEDED" and snap.final_result_ref == exec_res.order_no
+    assert snap.last_event_seq == 4
 
 
 def test_sse_status_codes_and_invalid_cursors() -> None:
@@ -264,7 +265,9 @@ def test_concurrent_event_seq_allocation_under_task_row_lock(test_prefix: str) -
     with open_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
-                cur.execute("UPDATE tasks SET status = 'SUCCEEDED' WHERE task_id = %s", (task_id,))
+                cur.execute("UPDATE task SET status = 'SUCCEEDED' WHERE task_id = %s", (task_id,))
+        snap = get_task_snapshot(conn, task_id=task_id)
+        assert snap is not None and snap.last_event_seq == 9
 
     app = create_app()
     with TestClient(app) as client:
