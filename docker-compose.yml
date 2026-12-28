@@ -1,4 +1,14 @@
+# ============================================================================
+# 本地开发与真库集成测试基础设施编排（PostgreSQL 16 + 可选 Kafka 3.9 KRaft）
+# ----------------------------------------------------------------------------
+# 1. postgres (默认必启) : 状态真源数据库，仅绑定本机 127.0.0.1:5432，数据持久化在 pgdata 卷
+#    默认 DISPATCH_MODE=pg（无 Kafka）启动：docker compose up -d
+# 2. kafka    (可选扩展) : 单节点无 ZooKeeper 的 KRaft 消息总线，仅绑定本机 127.0.0.1:9092
+#    启用 DISPATCH_MODE=kafka 启动：docker compose --profile kafka up -d
+# ============================================================================
+
 services:
+  # 1. 状态真源 PostgreSQL 16（PR1 引入）
   postgres:
     image: postgres:16
     environment:
@@ -15,7 +25,15 @@ services:
       timeout: 5s
       retries: 15
 
+  # 2. 异步调度总线 Kafka 3.9.0 KRaft 单节点（PR2 引入，按需启用）
+  # 关键配置说明：
+  # - profiles: ["kafka"]：默认 docker compose up -d 不启动 Kafka，只起 PostgreSQL
+  # - broker,controller 同节点运行（无需 ZooKeeper），9092 对客户端、9093 内部仲裁
+  # - ADVERTISED_LISTENERS=127.0.0.1:9092：供宿主机 Python Relay / Worker 直连
+  # - OFFSETS/TX 副本数降为 1 适配单机；REBALANCE_DELAY=0 加速本地测试
+  # - NUM_PARTITIONS=3：支持按 task_id 分区保序与多分区独立位移跟踪
   kafka:
+    profiles: ["kafka"]
     image: apache/kafka:3.9.0
     ports:
       - "127.0.0.1:9092:9092"

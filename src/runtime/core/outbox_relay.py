@@ -1,3 +1,17 @@
+"""Outbox 发件箱搬运工（PR2：把 PG outbox 里的待发任务安全送到 Kafka）。
+
+整体怎么干活（两阶段，不占着数据库连接发 Kafka）：
+1. 短事务 1（claim_pending_outbox）：从 PG 抢一批待发消息改成 CLAIMED，立刻提交并关连接。
+2. 事务外发 Kafka（KafkaProducerPublisher）：用 task_id 当分区键发给 Kafka，同步等全副本确认落盘。
+3. 短事务 2（mark_outbox_sent）：重新连 PG，核对认领人和代际号没错后改成 SENT 并记下分区和位移。
+
+文件里的主要角色：
+- OutboxMessage / KafkaPublisher / KafkaProducerPublisher / serialize_outbox_message：
+  装消息的对象、发送接口、同步发 Kafka 的实现、以及转成 JSON 字节的工具。
+- claim_pending_outbox / mark_outbox_sent：抢消息和标已发送的 2 个短事务 SQL 函数。
+- relay_once：把上面 3 步串起来跑一轮的主入口。
+"""
+
 from __future__ import annotations
 
 import json
@@ -6,17 +20,17 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import psycopg
-from kafka import KafkaProducer
 
 from runtime.config import get_dispatch_topic, get_kafka_bootstrap_servers
 from runtime.db import open_connection
 
 
-# --- 1. Contracts & Kafka Publisher ---
+# --- 1. 消息对象、Kafka 发送器与打包成 JSON ---
 
 
 @dataclass(frozen=True)
 class OutboxMessage:
+    """装一条被 Relay 领出来的待发消息（只读对象）。"""
     message_id: str
     tenant_id: str
     task_id: str
@@ -37,11 +51,17 @@ class OutboxMessage:
 
 
 class KafkaPublisher(Protocol):
+    """发送接口约定：生产接真 Kafka，测试可换成假发送器方便模拟故障。"""
     def publish(self, topic: str, key: bytes, value: bytes) -> tuple[int, int] | None: ...
 
 
 class KafkaProducerPublisher:
-    """Synchronous Kafka publisher waiting for broker persistence confirmation (acks=all)."""
+    """真 Kafka 发送器：发完必须同步等 Kafka 确认落盘（acks=all），绝不发完就不管。
+
+    1. 开机装配：连上 Kafka（默认 9092），锁死 acks="all" 和 retries=3。
+    2. 发消息：publish() 发出后立刻用 future.get() 等回执，拿到真实 (partition, offset) 再返回。
+    3. 收尾关闭：配合 with 使用，退出时先把缓冲刷完（flush）再关闭连接。
+    """
 
     def __init__(
         self,
@@ -49,6 +69,8 @@ class KafkaProducerPublisher:
         *,
         timeout_seconds: float = 10.0,
     ) -> None:
+        from kafka import KafkaProducer
+
         self._timeout_seconds = timeout_seconds
         self._producer = KafkaProducer(
             bootstrap_servers=bootstrap_servers or get_kafka_bootstrap_servers(),
@@ -73,7 +95,11 @@ class KafkaProducerPublisher:
 
 
 def serialize_outbox_message(msg: OutboxMessage) -> bytes:
-    """Serialize an outbox record to JSON bytes; Kafka event_id carries outbox.message_id."""
+    """把一条 OutboxMessage 打包成发往 Kafka 的 JSON 字节流。
+
+    1. 把 msg.message_id 放进 event_id 字段（下游 Worker 会拿它写 inbox 去重）。
+    2. 同时带上 kind 和旧别名 op_type，按键排序转成紧凑 UTF-8 字节返回。
+    """
     return json.dumps(
         {
             "event_id": msg.message_id,
@@ -92,7 +118,7 @@ def serialize_outbox_message(msg: OutboxMessage) -> bytes:
     ).encode("utf-8")
 
 
-# --- 2. Short-Transaction Claim & Mark-Sent SQL ---
+# --- 2. 抢待发消息与标已发送（两个短事务 SQL） ---
 
 
 def claim_pending_outbox(
@@ -102,10 +128,14 @@ def claim_pending_outbox(
     batch_size: int = 10,
     claim_ttl_seconds: float = 30.0,
 ) -> list[OutboxMessage]:
-    """Claim due PENDING rows first, then expired CLAIMED rows if batch_size is not filled.
+    """在一个短事务里抢一批待发消息：优先领 PENDING，数量不够再接管超时的 CLAIMED。
 
-    Splitting into two single-predicate queries guarantees PostgreSQL uses partial indexes
-    idx_outbox_pending_due and idx_outbox_claimed_expired instead of BitmapOr + Sort.
+    1. 先领到期的 PENDING 行：用 FOR UPDATE SKIP LOCKED 跳过别的 Relay 正在锁的行，
+       同一条 SQL 直接改成 CLAIMED、写上认领人、把代际号和尝试次数各 +1、发一张限时工牌（claim_expires_at）。
+    2. 如果没凑满 batch_size，再补捞工牌已过期的 CLAIMED 僵尸行（说明上一个 Relay 领完崩了），
+       同样换主并把代际号 +1 重新发。
+    3. 为什么拆成两条 SQL 而不写成一个 OR：写成 OR 会让 PG 没法直接顺着排好序的索引拿前 N 条
+       （退化成合并位图再额外排序）；拆开后分别精准命中 PENDING 和 CLAIMED 两个小索引，彻底绕开历史 SENT 行。
     """
     with conn.transaction():
         with conn.cursor() as cur:
@@ -204,7 +234,13 @@ def mark_outbox_sent(
     broker_partition: int | None = None,
     broker_offset: int | None = None,
 ) -> bool:
-    """Mark an outbox row SENT only if the caller still owns the matching CLAIMED generation."""
+    """在短事务里把发完的消息改成 SENT，并写回 Kafka 给的分区和位移凭证。
+
+    1. 更新条件死守 status='CLAIMED' + claimed_by + claim_generation 全部对得上，
+       防止卡顿超时后醒来的老 Relay 把新 Relay 的状态覆盖掉。
+    2. 对得上就改成 SENT、清空认领人和过期时间、记下 sent_at/分区/位移并返回 True；
+       已经被别人接管时改不到任何行，直接返回 False。
+    """
     with conn.transaction():
         with conn.cursor() as cur:
             cur.execute(
@@ -227,7 +263,7 @@ def mark_outbox_sent(
             return cur.fetchone() is not None
 
 
-# --- 3. Single-Pass Relay Loop ---
+# --- 3. 跑一轮完整搬运的主入口 ---
 
 
 def relay_once(
@@ -240,7 +276,13 @@ def relay_once(
     database_url: str | None = None,
     after_kafka_send_hook: Callable[[OutboxMessage], None] | None = None,
 ) -> list[OutboxMessage]:
-    """Run one relay pass: claim in short tx -> publish outside tx -> mark SENT in short tx."""
+    """把“抢消息 -> 关连接发 Kafka -> 标已发送”串起来跑一轮。
+
+    1. 短事务 1：借短连接调 claim_pending_outbox 抢一批消息改成 CLAIMED，提交后立刻关数据库连接。
+    2. 事务外发 Kafka：手里不占数据库连接和锁，拿 task_id 当分区键同步发给 Kafka 并拿到 (分区, 位移)；
+       紧接着触发可选的 after_kafka_send_hook（专供 R02 测试模拟“发完 Kafka 但标 SENT 前崩了”）。
+    3. 短事务 2：重开短连接调 mark_outbox_sent 核对代际号回写 SENT，把真正确认落盘的消息返回。
+    """
     target_topic = topic or get_dispatch_topic()
 
     with open_connection(database_url) as conn:
